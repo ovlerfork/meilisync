@@ -6,13 +6,34 @@ import yaml
 from loguru import logger
 
 from meilisync.discover import get_progress, get_source
-from meilisync.event import EventCollection
+from meilisync.event import EventCollection, has_synced_change
 from meilisync.meili import Meili
+from meilisync.progress import Progress
 from meilisync.schemas import Event
 from meilisync.settings import Settings
 from meilisync.version import __VERSION__
 
 app = typer.Typer()
+
+DEFAULT_BATCH_SIZE = 10000
+FLUSH_RETRY_DELAY = 10
+
+
+async def flush(collection: EventCollection, meili: Meili, progress: Progress):
+    """Send the queued events and save the position they reach once their tasks succeeded.
+
+    Events that arrive meanwhile are not covered by that position. If anything fails, the events
+    go back to the front of the queue and the saved position stays where it was.
+    """
+    position = collection.progress
+    events = collection.pop_ordered_events
+    try:
+        await meili.wait_for_success(await meili.send_events(events))
+    except BaseException:
+        collection.requeue(events)
+        raise
+    if position:
+        await progress.set(**position)
 
 
 @app.callback()
@@ -85,7 +106,22 @@ def start(
     progress = context.obj["progress"]
     meili_settings = settings.meilisearch
     collection = EventCollection()
+    insert_interval = meili_settings.insert_interval
+    # Without insert_size a batch still needs a limit, as it is sent as a single request.
+    flush_size = meili_settings.insert_size or (DEFAULT_BATCH_SIZE if insert_interval else 1)
     lock = None
+
+    async def try_flush():
+        try:
+            async with lock:
+                await flush(collection, meili, progress)
+            return True
+        except Exception as e:
+            logger.exception(
+                f"Error when insert data to MeiliSearch, "
+                f"{collection.size} events are kept and will be sent again: {e}"
+            )
+            return False
 
     async def _():
         nonlocal current_progress
@@ -129,7 +165,7 @@ def start(
                 count = 0
                 batch = 0
                 tasks = []
-                batch_size = meili_settings.insert_size or 10000
+                batch_size = meili_settings.insert_size or DEFAULT_BATCH_SIZE
                 target_batch_count = source_count // batch_size + 1
                 logger.info(f"Target batch count: {target_batch_count}")
                 async for items in source.get_full_data(sync, batch_size):
@@ -153,42 +189,32 @@ def start(
         if full_sync_performed and full_sync_progress:
             await progress.set(**full_sync_progress)
         logger.info(f'Start increment sync data from "{settings.source.type}" to MeiliSearch...')
+        if current_progress:
+            collection.progress = dict(current_progress)
         async for event in source:
             if settings.debug:
                 logger.debug(event)
-            current_progress = event.progress
-            if isinstance(event, Event):
-                sync = settings.get_sync(event.table)
-                if not sync:
-                    continue
-                if not meili_settings.insert_size and not meili_settings.insert_interval:
-                    task = await meili.handle_event(event, sync)
-                    await meili.wait_for_tasks([task])
-                    await progress.set(**current_progress)
-                else:
+            position = event.progress
+            if isinstance(event, Event) and (sync := settings.get_sync(event.table)):
+                event = await meili.handle_plugins_pre(sync, event)
+                if has_synced_change(sync, event):
                     collection.add_event(sync, event)
-                    if meili_settings.insert_size and collection.size >= meili_settings.insert_size:
-                        async with lock:
-                            tasks = await meili.handle_events(collection)
-                            await meili.wait_for_tasks(tasks)
-                            await progress.set(**current_progress)
-            else:
-                await progress.set(**current_progress)
+            # Nothing may be awaited between queueing an event and moving the position past it,
+            # or a flush could save the position of an event that was not in the queue yet.
+            collection.progress = position
+            # The timer saves the position of skipped events. Without a timer, and for the position
+            # a source starts from, it is saved here.
+            save_now = not insert_interval or not isinstance(event, Event)
+            if collection.size >= flush_size or (save_now and not collection.size):
+                while not await try_flush():
+                    await asyncio.sleep(FLUSH_RETRY_DELAY)
 
     async def interval():
-        if not settings.meilisearch.insert_interval:
+        if not insert_interval:
             return
         while True:
-            await asyncio.sleep(settings.meilisearch.insert_interval)
-            try:
-                async with lock:
-                    tasks = await meili.handle_events(collection)
-                    await meili.wait_for_tasks(tasks)
-                    if current_progress is not None:
-                        await progress.set(**current_progress)
-            except Exception as e:
-                logger.exception(e)
-                logger.error(f"Error when insert data to MeiliSearch: {e}")
+            await asyncio.sleep(insert_interval)
+            await try_flush()
 
     async def run():
         nonlocal lock

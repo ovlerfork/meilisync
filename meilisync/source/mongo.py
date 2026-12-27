@@ -48,7 +48,7 @@ def change_to_event(change: dict, resume_token: dict):
         event_type = EventType.create
         data = change["fullDocument"]
     elif operation_type == "replace":
-        event_type = EventType.create
+        event_type = EventType.overwrite
         data = change["fullDocument"]
     elif operation_type == "update":
         event_type = EventType.update

@@ -224,9 +224,15 @@ class Plugin:
 The `is_global` is used to indicate whether the plugin instance is global, if set to `True`, the plugin instance will be
 created only once, otherwise, the plugin instance will be created for each event.
 
+During incremental sync, `pre_event` is called once, when the event is read from the source, and its result decides
+whether an update touches a synced field. `post_event` is called after each request that contains the event, so it is
+called again if the request has to be repeated. `event.type` is `create`, `update`, `delete`, or `overwrite` for a
+document replaced as a whole in MongoDB.
+
 ### progress
 
-The progress is used to record the last sync position, such as binlog position for MySQL.
+The progress is used to record the last sync position, such as binlog position for MySQL. It is saved after Meilisearch
+has finished the tasks of the events it covers. After a restart, events past that position are read and sent again.
 
 - `type`: `file` or `redis`, if set to file, another option `path` is required.
 - `path`: the file path to store the progress, default is `progress.json`.
@@ -257,7 +263,13 @@ Meilisearch configuration.
 If nether `insert_size` nor `insert_interval` is set, it will insert each document immediately.
 
 If you prefer performance, just set and increase `insert_size` and `insert_interval`. The insert will be made as long as
-one of the conditions is met.
+one of the conditions is met. With `insert_interval` alone, an insert is also made after 10000 documents.
+
+Consecutive inserts and updates of an index are sent as one request, in the order they happened. Deletes and replaced
+documents are sent in requests of their own, at their place in that order.
+
+If a request or its Meilisearch task fails, the error is logged and all events of that insert are kept and sent again,
+before any newer ones. A document that Meilisearch rejects therefore stops the sync until the cause is fixed.
 
 ### sync
 
@@ -267,7 +279,8 @@ The sync configuration, you can add multiple sync tasks.
 - `index`: the Meilisearch index name, if not set, it will use the table name.
 - `full`: whether to do a full sync, default is `false`.
 - `fields`: the fields to sync, if not set, it will sync all fields. The key is table field name, the value is the
-  Meilisearch field name, if not set, it will use the table field name.
+  Meilisearch field name, if not set, it will use the table field name. An update that touches none of these fields,
+  apart from the primary key, is not sent.
 - `plugins`: the table level plugins, optional.
 - `attributes`: configure which fields should be indexed and how. Each field can have one or more of the following attributes:
   - `searchable`: Field can be searched for text matches

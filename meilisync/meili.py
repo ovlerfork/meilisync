@@ -4,7 +4,11 @@ from typing import AsyncGenerator, List, Optional, Type, Union
 
 from loguru import logger
 from meilisearch_python_sdk import AsyncClient
-from meilisearch_python_sdk.errors import MeilisearchApiError
+from meilisearch_python_sdk.errors import (
+    MeilisearchApiError,
+    MeilisearchTaskFailedError,
+    MeilisearchTimeoutError,
+)
 
 from meilisync.enums import EventType
 from meilisync.event import EventCollection
@@ -55,15 +59,22 @@ class Meili:
         if not events:
             return
 
-        index_name = index_name or sync.index_name
-        index = self.client.index(index_name)
         processed_events = []
         for event in events:
             processed_events.append(await self.handle_plugins_pre(sync, event))
-        events = processed_events
+        return await self.send_batch(sync, processed_events, event_type, index_name=index_name)
 
+    async def send_batch(
+        self,
+        sync: Sync,
+        events: List[Event],
+        event_type: EventType,
+        index_name: str | None = None,
+    ):
+        """Send events that already went through pre_event as one request."""
+        index = self.client.index(index_name or sync.index_name)
         task = None
-        if event_type == EventType.create:
+        if event_type in (EventType.create, EventType.overwrite):
             task = await index.add_documents(
                 [event.mapping_data(sync.fields) for event in events], primary_key=sync.pk
             )
@@ -86,7 +97,7 @@ class Meili:
     ):
         event = await self.handle_plugins_pre(sync, event)
         index = self.client.index(index_name or sync.index_name)
-        if event.type == EventType.create:
+        if event.type in (EventType.create, EventType.overwrite):
             task = await index.add_documents([event.mapping_data(sync.fields)], primary_key=sync.pk)
         elif event.type == EventType.update:
             task = await index.update_documents(
@@ -107,15 +118,50 @@ class Meili:
                 tasks.append(task)
         return tasks
 
+    async def send_events(self, events: list[tuple[Sync, Event]]):
+        """Send events that already went through pre_event with as few requests as order allows.
+
+        Inserts and updates share an update request, which creates missing documents. A replace
+        has to drop the fields it no longer has, so it needs an add request of its own.
+        """
+        batches: list[tuple[Sync, EventType, list[Event]]] = []
+        last_batches: dict[str, tuple[Sync, EventType, list[Event]]] = {}
+        for sync, event in events:
+            event_type = EventType.update if event.type == EventType.create else event.type
+            batch = last_batches.get(sync.index_name)
+            if batch is None or batch[0] is not sync or batch[1] != event_type:
+                batch = (sync, event_type, [])
+                last_batches[sync.index_name] = batch
+                batches.append(batch)
+            batch[2].append(event)
+        return [
+            await self.send_batch(sync, batch_events, event_type)
+            for sync, event_type, batch_events in batches
+        ]
+
+    async def wait_for_success(self, tasks: list):
+        """Wait for the tasks and raise if one of them did not succeed."""
+        for task in tasks:
+            while True:
+                try:
+                    result = await self.wait_for_task_with_retry(task.task_uid)
+                    break
+                except MeilisearchTimeoutError:
+                    # The task is still queued or running; sending it again would only add load.
+                    logger.warning(f"Task {task.task_uid} is not finished yet, still waiting")
+            if result.status != "succeeded":
+                raise MeilisearchTaskFailedError(
+                    f"Task {task.task_uid} {result.status}: {result.error}"
+                )
+
     async def wait_for_task_with_retry(self, task_uid):
         while True:
             try:
-                await self.client.wait_for_task(
+                return await self.client.wait_for_task(
                     task_id=task_uid,
                     timeout_in_ms=self.wait_for_task_timeout,
                     interval_in_ms=self.wait_for_task_interval,
                 )
-                break
             except Exception as e:
                 if is_http_status_error(e, 408):
                     logger.debug(f"Task {task_uid} timeout (408), retrying wait...")

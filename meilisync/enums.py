@@ -4,6 +4,7 @@ from enum import Enum
 class EventType(str, Enum):
     create = "create"
     update = "update"
+    overwrite = "overwrite"
     delete = "delete"
 
 

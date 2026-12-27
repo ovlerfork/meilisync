@@ -43,5 +43,5 @@ def test_replace_event_reindexes_full_document():
         {"token": 2},
     )
 
-    assert event.type == EventType.create
+    assert event.type == EventType.overwrite
     assert event.data == {"_id": "item-1", "name": "new"}
